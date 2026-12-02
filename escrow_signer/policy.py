@@ -34,7 +34,7 @@ log = logging.getLogger("escrow_signer")
 
 #: The ledger's channel_id for proceeds sweeps — not a channel, a label no 32-byte id can equal.
 SWEEP_CHANNEL = "sweep:proceeds"
-#: A sweep with no receipt after this long is released (its nonce is never handed out again).
+#: Age at which a missing sweep receipt also triggers a check of the mined account nonce.
 SWEEP_GIVE_UP_S = 86_400
 
 ALARM_CODES = frozenset({
@@ -74,6 +74,16 @@ def _debit_deadline(channel: Channel) -> int:
     """The last second debitChannel is accepted; expireChannel only works after it."""
     window = cfg.ESCROW_V2_SETTLE_WINDOW_S if getattr(channel, "v2", False) else 0
     return int(channel.expires_at) + window
+
+
+def _receipt_fee(receipt: dict) -> int | None:
+    try:
+        gas = int(receipt["gasUsed"], 16)
+        price = int(receipt["effectiveGasPrice"], 16)
+    except (KeyError, TypeError, ValueError):
+        return None
+    fee = gas * price
+    return fee if gas >= 0 and price >= 0 and fee < 2**63 else None
 
 
 def _channel_bytes(ledger_channel_id: str) -> bytes | None:
@@ -188,8 +198,9 @@ class PolicySigner:
         now = int(self._clock())
         for row in self.ledger.unresolved():
             receipt_id = bytes.fromhex(row.receipt_id[2:])
-            used = self.rpc.receipt_used(cfg.ESCROW, receipt_id,
-                                         channel_id=_channel_bytes(row.channel_id))
+            # Only a buyer debit records an escrow receipt or has a signed expiry.
+            used = row.amount_units > 0 and self.rpc.receipt_used(
+                cfg.ESCROW, receipt_id, channel_id=_channel_bytes(row.channel_id))
             if used:
                 self.ledger.mark_mined(row)
                 log.info("reconcile: receipt %s collected on chain", row.receipt_id)
@@ -202,20 +213,22 @@ class PolicySigner:
                     self.ledger.record_attempt_status(attempt["tx_hash"], "absent")
                     continue
                 status = str(receipt.get("status", ""))
-                self.ledger.record_attempt_status(attempt["tx_hash"], status)
+                fee = _receipt_fee(receipt)
+                self.ledger.record_attempt_status(attempt["tx_hash"], status, revert_fee_wei=fee if status == "0x0" else None)
                 if status == "0x1":
-                    fee = int(str(receipt.get("gasUsed", "0x0")), 16) * int(
-                        str(receipt.get("effectiveGasPrice", "0x0")), 16)
-                    self.ledger.mark_mined(row, tx_hash=attempt["tx_hash"], fee_wei=fee)
+                    self.ledger.mark_mined(row, tx_hash=attempt["tx_hash"], fee_wei=fee or 0)
                     landed = True
                     break
                 if status == "0x0":
+                    if attempt["account_nonce"] != row.account_nonce:
+                        continue  # this revert belongs to an earlier incarnation
                     self.ledger.mark_dead(row, "transaction reverted on chain")
                     landed = True
                     break
             if landed:
                 continue
-            if row.state == "signed" and self._rebroadcast(row, attempts) and now <= row.deadline:
+            if (row.state == "signed" and self._rebroadcast(row, attempts)
+                    and (not row.amount_units or now <= row.deadline)):
                 # Sent again: it may land, and it holds its account nonce so the debits signed
                 # after it can mine. Past the deadline it still goes out (it reverts
                 # ChannelExpired, but closes the nonce gap) and the row is released below.
@@ -233,7 +246,7 @@ class PolicySigner:
                 self.ledger.mark_dead(row, "never signed")
                 log.warning("reconcile: row %s released, never signed", row.receipt_id)
                 continue
-            if now > row.deadline:
+            if row.amount_units > 0 and now > row.deadline:
                 # Past the deadline the contract reverts ChannelExpired, so this debit can
                 # never land: the budget it holds is free to release. Only here, and only
                 # with a successful `usedReceipts` read behind it.
@@ -248,7 +261,7 @@ class PolicySigner:
         prefix = "Bearer "
         if not header.startswith(prefix):
             return False
-        return hmac.compare_digest(header[len(prefix):].strip(), self.s.token)
+        return hmac.compare_digest(header[len(prefix):].strip().encode(), self.s.token.encode())
 
     def handle(self, raw_body: bytes) -> Decision:
         """Everything after auth and the size cap, which the server enforces first."""
@@ -697,7 +710,8 @@ class PolicySigner:
 
     def _settle_sweep_row(self, row) -> bool:
         """True once the previous sweep is resolved (mined or dead); False while in flight."""
-        for attempt in self.ledger.attempts_for(row.chain_id, row.escrow, row.receipt_id):
+        attempts = self.ledger.attempts_for(row.chain_id, row.escrow, row.receipt_id)
+        for attempt in attempts:
             try:
                 receipt = self.rpc.receipt(attempt["tx_hash"])
             except RpcUnavailable:
@@ -705,21 +719,31 @@ class PolicySigner:
             if not receipt:
                 continue
             status = str(receipt.get("status", ""))
-            self.ledger.record_attempt_status(attempt["tx_hash"], status)
+            fee = _receipt_fee(receipt)
+            self.ledger.record_attempt_status(attempt["tx_hash"], status, revert_fee_wei=fee if status == "0x0" else None)
             if status == "0x1":
-                fee = int(str(receipt.get("gasUsed", "0x0")), 16) * int(
-                    str(receipt.get("effectiveGasPrice", "0x0")), 16)
-                self.ledger.mark_mined(row, tx_hash=attempt["tx_hash"], fee_wei=fee)
+                self.ledger.mark_mined(row, tx_hash=attempt["tx_hash"], fee_wei=fee or 0)
                 return True
             if status == "0x0":
+                if attempt["account_nonce"] != row.account_nonce:
+                    continue
                 self.ledger.mark_dead(row, "sweep reverted on chain")
                 return True
-        if row.state == "reserved" or self.ledger.now() - row.ts > SWEEP_GIVE_UP_S:
-            # Never signed, or no receipt for a day: release it. A nonce a signed attempt
-            # carried is never handed out again (`mark_dead` gives back only one no attempt
-            # used, and boot re-reads the chain's pending count).
-            self.ledger.mark_dead(row, "sweep never landed")
+        if row.state == "reserved":
+            self.ledger.mark_dead(row, "sweep never signed")
             return True
+        if self.ledger.now() - row.ts > SWEEP_GIVE_UP_S:
+            # An ERC-20 transfer has no deadline. Release only once its nonce is spent
+            # in a block, so the signed transaction can no longer land later.
+            try:
+                consumed = self.rpc.transaction_count(self.address, "latest") > row.account_nonce
+            except RpcUnavailable:
+                return False
+            if consumed:
+                self.ledger.mark_dead(row, "sweep nonce already consumed")
+                return True
+        if row.state == "signed":
+            self._rebroadcast(row, attempts)
         return False
 
     def _audit_sweep(self, decision: Decision) -> Decision:

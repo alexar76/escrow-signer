@@ -161,14 +161,19 @@ def test_one_sweep_in_flight_at_a_time(sweeper):
     assert states == ["broadcast", "mined"]
 
 
-def test_a_sweep_that_never_lands_is_released_after_a_day(sweeper, clock):
+def test_pending_sweep_survives_restart_and_waits_for_a_mined_nonce(sweeper, clock):
     sweeper.rpc.token_units = 1_500_000
     sweeper.sweep_proceeds()
+    sweeper.boot()
+    assert sweeper.ready and _sweep_rows(sweeper)[0].state == "broadcast"
     clock.now += SWEEP_GIVE_UP_S + 1
     sweeper.rpc.token_units = 0
     assert sweeper.sweep_proceeds() is None
     (row,) = _sweep_rows(sweeper)
-    assert row.state == "dead" and row.dead_reason == "sweep never landed"
+    assert row.state == "broadcast"
+    sweeper.rpc.nonce = row.account_nonce + 1
+    assert sweeper.sweep_proceeds() is None
+    assert _sweep_rows(sweeper)[0].state == "dead"
 
 
 def test_the_gas_only_daily_limit_applies(clock, tmp_path):

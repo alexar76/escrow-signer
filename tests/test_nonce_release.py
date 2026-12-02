@@ -40,6 +40,30 @@ def row_for(signer, decision):
     return signer.ledger.get(cfg.CHAIN_ID, cfg.ESCROW, decision.receipt_id)
 
 
+def test_mined_revert_charges_gas_and_does_not_close_a_later_attempt(signer):
+    call = sign_debit(signer, receipt=b"\x41" * 32)
+    first = signer.handle(envelope(call))
+    signer.rpc.receipts[first.tx_hash] = {"status": "0x0", "gasUsed": "0x10", "effectiveGasPrice": "0x2"}
+    signer.rpc.nonce = 1
+    signer.boot()
+    assert row_for(signer, first).state == "dead"
+    assert signer.ledger.fee_wei_window(cfg.CHAIN_ID, cfg.ESCROW, 0) == 32
+
+    retry = signer.handle(envelope(call))
+    assert retry.status == 200 and retry.tx_hash != first.tx_hash
+    signer.boot()
+    row = row_for(signer, retry)
+    assert row.state == "broadcast" and row.tx_hash == retry.tx_hash
+    assert signer.ledger.fee_wei_window(cfg.CHAIN_ID, cfg.ESCROW, 0) == 32 + row.max_fee_wei * row.gas_limit
+
+
+def test_legacy_revert_without_fee_fields_keeps_a_conservative_charge(signer):
+    row = good_debit(signer, b"\x42" * 32)
+    signer.rpc.receipts[row.tx_hash] = {"status": "0x0"}
+    signer.boot()
+    assert signer.ledger.fee_wei_window(cfg.CHAIN_ID, cfg.ESCROW, 0) == cfg.GAS_HARD_CAP * row.max_fee_wei
+
+
 def good_debit(signer, receipt: bytes):
     d = signer.handle(envelope(sign_debit(signer, receipt=receipt)))
     assert d.status == 200, d.reason_code

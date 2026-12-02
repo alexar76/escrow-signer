@@ -33,6 +33,8 @@ from dataclasses import dataclass
 
 from eth_utils import keccak
 
+from escrow_signer.config import GAS_HARD_CAP
+
 STATES = ("reserved", "signed", "broadcast", "mined", "dead", "superseded")
 _COUNTED = ("reserved", "signed", "broadcast", "mined")  # states that hold budget
 _LIVE = ("reserved", "signed", "broadcast")              # not yet terminal
@@ -99,6 +101,8 @@ CREATE TABLE IF NOT EXISTS tx_attempt (
     seq            INTEGER NOT NULL UNIQUE
 );
 CREATE INDEX IF NOT EXISTS idx_attempt_receipt ON tx_attempt(chain_id, escrow, receipt_id);
+CREATE INDEX IF NOT EXISTS idx_attempt_reverted ON tx_attempt(chain_id, escrow, sent_at)
+    WHERE receipt_status='0x0';
 
 CREATE TABLE IF NOT EXISTS audit (
     seq          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -265,8 +269,11 @@ class Ledger:
             # Additive: the signed transaction itself, so a broadcast that never reached a node
             # can be sent again. Without it a 'signed' row was a permanent hole at its account
             # nonce and every later debit queued behind it (audit 2026-11-11, escrow-3).
-            if "raw_tx" not in {r["name"] for r in self.db.execute("PRAGMA table_info(tx_attempt)")}:
+            columns = {r["name"] for r in self.db.execute("PRAGMA table_info(tx_attempt)")}
+            if "raw_tx" not in columns:
                 self.db.execute("ALTER TABLE tx_attempt ADD COLUMN raw_tx TEXT NOT NULL DEFAULT ''")
+            if "revert_fee_wei" not in columns:
+                self.db.execute("ALTER TABLE tx_attempt ADD COLUMN revert_fee_wei INTEGER")
             self.db.execute(
                 "INSERT OR IGNORE INTO clock_guard(id, max_ts, max_seq) VALUES (1, 0, 0)")
             for name in ("spend", "audit"):
@@ -442,7 +449,13 @@ class Ledger:
             "  ELSE max_fee_wei * gas_limit END), 0) AS total FROM spend"
             f" WHERE chain_id=? AND escrow=? AND ts > ? AND state IN {COUNTED}",
             (chain_id, escrow, since_ts)).fetchone()
-        return int(row["total"])
+        # A mined revert consumes gas even when the debit reservation is released or
+        # retried at a fresh nonce. Older attempts recorded only the receipt status.
+        reverted = self.db.execute(
+            "SELECT COALESCE(SUM(COALESCE(revert_fee_wei, max_fee_wei * ?)), 0) AS total"
+            " FROM tx_attempt WHERE chain_id=? AND escrow=? AND sent_at > ? AND receipt_status='0x0'",
+            (GAS_HARD_CAP, chain_id, escrow, since_ts)).fetchone()
+        return int(row["total"]) + int(reverted["total"])
 
     # ── rows ──────────────────────────────────────────────────────────────────────
 
@@ -901,9 +914,11 @@ class Ledger:
                  "chain_id": row.chain_id, "from_addr": held["from_addr"]})
 
     @_serialized
-    def record_attempt_status(self, tx_hash: str, status: str) -> None:
-        self.db.execute("UPDATE tx_attempt SET receipt_status = ? WHERE tx_hash = ?",
-                        (status, tx_hash))
+    def record_attempt_status(self, tx_hash: str, status: str, *, revert_fee_wei: int | None = None) -> None:
+        self.db.execute(
+            "UPDATE tx_attempt SET receipt_status=?, revert_fee_wei=COALESCE(?, revert_fee_wei)"
+            " WHERE tx_hash=? AND (? != 'absent' OR receipt_status NOT IN ('0x0','0x1'))",
+            (status, revert_fee_wei, tx_hash, status))
 
     @_serialized
     def set_next_nonce(self, chain_id: int, from_addr: str, nonce: int) -> None:
