@@ -868,6 +868,37 @@ class ChainUnverified(RuntimeError):
     """The chain does not look like the one this service was pinned to."""
 
 
+#: Reasons a boot refused that the next attempt can clear. The others (a ledger whose chain of
+#: records does not verify, a clock that went back) need a person.
+BOOT_RETRYABLE = ("boot_reconciliation",)
+
+
+def run_boot_retries(signer: PolicySigner, lock, *, interval_s: int = 15, stop=None,
+                     sleep=time.sleep) -> bool:
+    """Boot again until the chain answers. Returns True once the signer is ready.
+
+    boot() ran once at start. An RPC endpoint that answered 403 or timed out for a few seconds
+    while the container restarted left the service answering 503 boot_reconciliation to every
+    debit for good: nothing called boot() again, and the restart policy acts only on exit.
+    Debits stayed unsigned past their buyer-signed deadlines, and those calls were served
+    without being collected. Same lock as the request path, so a boot and a debit never
+    interleave.
+    """
+    while not signer.ready and signer.not_ready_reason in BOOT_RETRYABLE:
+        if stop is not None and stop.is_set():
+            return False
+        sleep(interval_s)
+        try:
+            with lock:
+                if not signer.ready:
+                    signer.boot()
+        except Exception:  # noqa: BLE001 - the loop must outlive one bad attempt
+            log.exception("boot retry failed")
+    if signer.ready:
+        log.info("boot retry: the signer is ready")
+    return signer.ready
+
+
 def run_sweeps(signer: PolicySigner, lock, *, interval_s: int, first_delay_s: int = 300,
                stop=None, sleep=time.sleep) -> None:
     """The sweep's only trigger: this loop, inside the signer's own process.

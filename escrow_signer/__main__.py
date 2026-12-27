@@ -9,7 +9,7 @@ import threading
 from escrow_signer import config as cfg
 from escrow_signer.chainio import RpcPool
 from escrow_signer.ledger import Ledger, LedgerUnavailable
-from escrow_signer.policy import PolicySigner, run_sweeps
+from escrow_signer.policy import BOOT_RETRYABLE, PolicySigner, run_boot_retries, run_sweeps
 from escrow_signer.server import make_server
 
 log = logging.getLogger("escrow_signer")
@@ -50,6 +50,10 @@ def main() -> int:
     server = make_server(signer, settings.bind_host, settings.bind_port)
     log.info("listening on %s:%d path=%s", settings.bind_host, settings.bind_port,
              settings.sign_path)
+    if not signer.ready and signer.not_ready_reason in BOOT_RETRYABLE:
+        # "Until this clears" needs someone to look again: boot is retried every 15 seconds.
+        threading.Thread(target=run_boot_retries, name="boot-retry", daemon=True,
+                         args=(signer, server.signing_lock)).start()
     if settings.sweep_to:
         # Same lock as the request path: a sweep and a debit are never signed at once.
         threading.Thread(target=run_sweeps, name="proceeds-sweep", daemon=True,
