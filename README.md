@@ -3,13 +3,13 @@
 <!-- aicom-readme-badges -->
 <p align="center">
   <a href="https://github.com/alexar76/escrow-signer/actions/workflows/ci.yml"><img src="https://github.com/alexar76/escrow-signer/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="https://alexar76.github.io/escrow-signer/"><img src="https://img.shields.io/badge/landing-GitHub%20Pages-9c70ff" alt="Landing" /></a>
+  <img src="https://img.shields.io/badge/python-%3E%3D3.11-3776AB" alt="Python >=3.11" />
+  <img src="https://img.shields.io/badge/tests-164-4c1" alt="164 tests" />
+  <img src="https://img.shields.io/badge/dependencies-1-4c1" alt="One dependency" />
   <img src="https://img.shields.io/badge/allowed%20selectors-1-8d83ff" alt="One allowed selector" />
   <img src="https://img.shields.io/badge/chain-Base%208453-0052FF" alt="Base mainnet" />
-  <img src="https://img.shields.io/badge/docs-EN%20RU%20ES%20FR%20ZH-9c70ff" alt="5 languages" />
-  <img src="https://img.shields.io/badge/python-%3E%3D3.11-3776AB" alt="Python >=3.11" />
-  <img src="https://img.shields.io/badge/tests-95-4c1" alt="95 tests" />
-  <a href="https://github.com/alexar76/escrow-signer/blob/main/LICENSE"><img src="https://raw.githubusercontent.com/alexar76/escrow-signer/refs/heads/main/docs/badges/license.svg" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/docs-EN%20RU%20ES%20FR%20ZH-9c70ff" alt="Documentation in 5 languages" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-4c1" alt="License: MIT" /></a>
 </p>
 <!-- /aicom-readme-badges -->
 
